@@ -1,0 +1,22 @@
+version: "2"
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  exclusions:
+    warn-unused: true
+formatters:
+  enable:
+    - gci
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/kohdice/cw
+run:
+  timeout: 5m
