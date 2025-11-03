@@ -43,6 +43,11 @@ settings.local.json
 # Codex
 .codex
 
+# OpenCode
+opencode.json
+
+.agents
+
 # MCP
 .lsmcp
 lsmcp.schema.json
