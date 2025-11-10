@@ -95,9 +95,7 @@ pub async fn filter_log_events(
         .log_group_name(log_group_name)
         .limit(limit);
 
-    if let Some(pattern) = filter_pattern
-        && !pattern.is_empty()
-    {
+    if let Some(pattern) = filter_pattern.filter(|p| !p.is_empty()) {
         request = request.filter_pattern(pattern);
     }
 
