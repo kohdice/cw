@@ -59,3 +59,85 @@ pub async fn list_log_groups(
         next_token: response.next_token().map(String::from),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_log_group_type_conversion() {
+        // Test that LogGroupType can be created with all fields
+        let log_group = LogGroupType {
+            log_group_name: Some("/aws/lambda/my-function".to_string()),
+            creation_time: Some(1609459200000),
+            retention_in_days: Some(7),
+            stored_bytes: Some(1024),
+            arn: Some(
+                "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/my-function".to_string(),
+            ),
+        };
+
+        assert_eq!(
+            log_group.log_group_name,
+            Some("/aws/lambda/my-function".to_string())
+        );
+        assert_eq!(log_group.creation_time, Some(1609459200000));
+        assert_eq!(log_group.retention_in_days, Some(7));
+        assert_eq!(log_group.stored_bytes, Some(1024));
+    }
+
+    #[test]
+    fn test_log_group_type_with_none_fields() {
+        // Test that LogGroupType can be created with None fields
+        let log_group = LogGroupType {
+            log_group_name: Some("/aws/lambda/my-function".to_string()),
+            creation_time: None,
+            retention_in_days: None,
+            stored_bytes: None,
+            arn: None,
+        };
+
+        assert_eq!(
+            log_group.log_group_name,
+            Some("/aws/lambda/my-function".to_string())
+        );
+        assert_eq!(log_group.creation_time, None);
+        assert_eq!(log_group.retention_in_days, None);
+        assert_eq!(log_group.stored_bytes, None);
+        assert_eq!(log_group.arn, None);
+    }
+
+    #[test]
+    fn test_list_log_groups_structure() {
+        // Test that ListLogGroups can be created
+        let log_groups = vec![LogGroupType {
+            log_group_name: Some("/aws/lambda/function1".to_string()),
+            creation_time: Some(1609459200000),
+            retention_in_days: Some(7),
+            stored_bytes: Some(1024),
+            arn: None,
+        }];
+
+        let list = ListLogGroups {
+            log_groups: log_groups.clone(),
+            next_token: Some("next-token".to_string()),
+        };
+
+        assert_eq!(list.log_groups.len(), 1);
+        assert_eq!(
+            list.log_groups[0].log_group_name,
+            Some("/aws/lambda/function1".to_string())
+        );
+        assert_eq!(list.next_token, Some("next-token".to_string()));
+    }
+
+    #[test]
+    fn test_vec_capacity_allocation() {
+        // Test that Vec::with_capacity allocates correctly
+        for capacity in [1, 10, 25, 50] {
+            let vec: Vec<LogGroupType> = Vec::with_capacity(capacity);
+            assert!(vec.capacity() >= capacity);
+            assert_eq!(vec.len(), 0);
+        }
+    }
+}
