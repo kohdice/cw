@@ -118,7 +118,8 @@ pub async fn filter_log_events(
         .await
         .context("Failed to filter log events from CloudWatch Logs")?;
 
-    let mut events = Vec::new();
+    let capacity = limit.min(100) as usize;
+    let mut events = Vec::with_capacity(capacity);
 
     for event in response.events() {
         events.push(FilteredLogEvent {
