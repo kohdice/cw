@@ -32,6 +32,33 @@ pub enum Commands {
         #[arg(long)]
         next_token: Option<String>,
     },
+
+    /// Filter CloudWatch log events
+    FilterLogEvents {
+        /// The name of the log group to search
+        #[arg(long)]
+        log_group_name: String,
+
+        /// The filter pattern to use (leave empty for no filter)
+        #[arg(long)]
+        filter_pattern: Option<String>,
+
+        /// The start of the time range (Unix timestamp in milliseconds)
+        #[arg(long)]
+        start_time: Option<i64>,
+
+        /// The end of the time range (Unix timestamp in milliseconds)
+        #[arg(long)]
+        end_time: Option<i64>,
+
+        /// Maximum number of events to return (1-100)
+        #[arg(short, long, default_value = "100", value_parser = clap::value_parser!(i32).range(1..=100))]
+        limit: i32,
+
+        /// The token for the next set of events to return
+        #[arg(long)]
+        next_token: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -55,6 +82,7 @@ mod tests {
                 assert_eq!(limit, 50); // default value
                 assert_eq!(next_token, None);
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
     }
 
@@ -78,6 +106,7 @@ mod tests {
                 assert_eq!(limit, 50);
                 assert_eq!(next_token, None);
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
     }
 
@@ -89,6 +118,7 @@ mod tests {
             Commands::ListLogGroups { limit, .. } => {
                 assert_eq!(limit, 10);
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
     }
 
@@ -123,6 +153,7 @@ mod tests {
                 assert_eq!(limit, 25);
                 assert_eq!(next_token, Some("token123".to_string()));
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
     }
 
@@ -134,6 +165,7 @@ mod tests {
             Commands::ListLogGroups { limit, .. } => {
                 assert_eq!(limit, 1);
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
 
         let args = Args::try_parse_from(["cw", "list-log-groups", "--limit", "50"]).unwrap();
@@ -142,6 +174,7 @@ mod tests {
             Commands::ListLogGroups { limit, .. } => {
                 assert_eq!(limit, 50);
             }
+            _ => panic!("Expected ListLogGroups command"),
         }
     }
 
@@ -169,5 +202,261 @@ mod tests {
 
         assert_eq!(args.region, Some("eu-west-1".to_string()));
         assert_eq!(args.profile, Some("dev".to_string()));
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_minimal() {
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents {
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            } => {
+                assert_eq!(log_group_name, "/aws/lambda/my-function");
+                assert_eq!(filter_pattern, None);
+                assert_eq!(start_time, None);
+                assert_eq!(end_time, None);
+                assert_eq!(limit, 100); // default value
+                assert_eq!(next_token, None);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_with_pattern() {
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--filter-pattern",
+            "ERROR",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents {
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            } => {
+                assert_eq!(log_group_name, "/aws/lambda/my-function");
+                assert_eq!(filter_pattern, Some("ERROR".to_string()));
+                assert_eq!(start_time, None);
+                assert_eq!(end_time, None);
+                assert_eq!(limit, 100);
+                assert_eq!(next_token, None);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_with_global_options() {
+        let args = Args::try_parse_from([
+            "cw",
+            "--region",
+            "us-west-2",
+            "--profile",
+            "production",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--filter-pattern",
+            "[ERROR]",
+        ])
+        .unwrap();
+
+        assert_eq!(args.region, Some("us-west-2".to_string()));
+        assert_eq!(args.profile, Some("production".to_string()));
+
+        match args.command {
+            Commands::FilterLogEvents {
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            } => {
+                assert_eq!(log_group_name, "/aws/lambda/my-function");
+                assert_eq!(filter_pattern, Some("[ERROR]".to_string()));
+                assert_eq!(start_time, None);
+                assert_eq!(end_time, None);
+                assert_eq!(limit, 100);
+                assert_eq!(next_token, None);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_with_time_range() {
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--start-time",
+            "1609459200000",
+            "--end-time",
+            "1609545600000",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents {
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            } => {
+                assert_eq!(log_group_name, "/aws/lambda/my-function");
+                assert_eq!(filter_pattern, None);
+                assert_eq!(start_time, Some(1609459200000));
+                assert_eq!(end_time, Some(1609545600000));
+                assert_eq!(limit, 100);
+                assert_eq!(next_token, None);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_with_all_options() {
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--filter-pattern",
+            "ERROR",
+            "--start-time",
+            "1609459200000",
+            "--end-time",
+            "1609545600000",
+            "--limit",
+            "50",
+            "--next-token",
+            "token123",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents {
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            } => {
+                assert_eq!(log_group_name, "/aws/lambda/my-function");
+                assert_eq!(filter_pattern, Some("ERROR".to_string()));
+                assert_eq!(start_time, Some(1609459200000));
+                assert_eq!(end_time, Some(1609545600000));
+                assert_eq!(limit, 50);
+                assert_eq!(next_token, Some("token123".to_string()));
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_filter_log_events_with_limit() {
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents { limit, .. } => {
+                assert_eq!(limit, 10);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+    }
+
+    #[test]
+    fn test_filter_log_events_limit_validation() {
+        // Valid range: 1
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--limit",
+            "1",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents { limit, .. } => {
+                assert_eq!(limit, 1);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+
+        // Valid range: 100
+        let args = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--limit",
+            "100",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::FilterLogEvents { limit, .. } => {
+                assert_eq!(limit, 100);
+            }
+            _ => panic!("Expected FilterLogEvents command"),
+        }
+
+        // Out of range: 0
+        let result = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--limit",
+            "0",
+        ]);
+        assert!(result.is_err());
+
+        // Out of range: 101
+        let result = Args::try_parse_from([
+            "cw",
+            "filter-log-events",
+            "--log-group-name",
+            "/aws/lambda/my-function",
+            "--limit",
+            "101",
+        ]);
+        assert!(result.is_err());
     }
 }
