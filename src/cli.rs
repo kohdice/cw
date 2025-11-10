@@ -13,7 +13,7 @@ pub struct Args {
     pub profile: Option<String>,
 
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -73,11 +73,11 @@ mod tests {
         assert_eq!(args.profile, None);
 
         match args.command {
-            Commands::ListLogGroups {
+            Some(Commands::ListLogGroups {
                 log_group_name_pattern,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name_pattern, None);
                 assert_eq!(limit, 50); // default value
                 assert_eq!(next_token, None);
@@ -97,11 +97,11 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::ListLogGroups {
+            Some(Commands::ListLogGroups {
                 log_group_name_pattern,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name_pattern, Some("/aws/lambda/*".to_string()));
                 assert_eq!(limit, 50);
                 assert_eq!(next_token, None);
@@ -115,7 +115,7 @@ mod tests {
         let args = Args::try_parse_from(["cw", "list-log-groups", "--limit", "10"]).unwrap();
 
         match args.command {
-            Commands::ListLogGroups { limit, .. } => {
+            Some(Commands::ListLogGroups { limit, .. }) => {
                 assert_eq!(limit, 10);
             }
             _ => panic!("Expected ListLogGroups command"),
@@ -144,11 +144,11 @@ mod tests {
         assert_eq!(args.profile, Some("production".to_string()));
 
         match args.command {
-            Commands::ListLogGroups {
+            Some(Commands::ListLogGroups {
                 log_group_name_pattern,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name_pattern, Some("/aws/lambda/*".to_string()));
                 assert_eq!(limit, 25);
                 assert_eq!(next_token, Some("token123".to_string()));
@@ -162,7 +162,7 @@ mod tests {
         let args = Args::try_parse_from(["cw", "list-log-groups", "--limit", "1"]).unwrap();
 
         match args.command {
-            Commands::ListLogGroups { limit, .. } => {
+            Some(Commands::ListLogGroups { limit, .. }) => {
                 assert_eq!(limit, 1);
             }
             _ => panic!("Expected ListLogGroups command"),
@@ -171,7 +171,7 @@ mod tests {
         let args = Args::try_parse_from(["cw", "list-log-groups", "--limit", "50"]).unwrap();
 
         match args.command {
-            Commands::ListLogGroups { limit, .. } => {
+            Some(Commands::ListLogGroups { limit, .. }) => {
                 assert_eq!(limit, 50);
             }
             _ => panic!("Expected ListLogGroups command"),
@@ -215,14 +215,14 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents {
+            Some(Commands::FilterLogEvents {
                 log_group_name,
                 filter_pattern,
                 start_time,
                 end_time,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name, "/aws/lambda/my-function");
                 assert_eq!(filter_pattern, None);
                 assert_eq!(start_time, None);
@@ -247,14 +247,14 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents {
+            Some(Commands::FilterLogEvents {
                 log_group_name,
                 filter_pattern,
                 start_time,
                 end_time,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name, "/aws/lambda/my-function");
                 assert_eq!(filter_pattern, Some("ERROR".to_string()));
                 assert_eq!(start_time, None);
@@ -286,14 +286,14 @@ mod tests {
         assert_eq!(args.profile, Some("production".to_string()));
 
         match args.command {
-            Commands::FilterLogEvents {
+            Some(Commands::FilterLogEvents {
                 log_group_name,
                 filter_pattern,
                 start_time,
                 end_time,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name, "/aws/lambda/my-function");
                 assert_eq!(filter_pattern, Some("[ERROR]".to_string()));
                 assert_eq!(start_time, None);
@@ -320,14 +320,14 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents {
+            Some(Commands::FilterLogEvents {
                 log_group_name,
                 filter_pattern,
                 start_time,
                 end_time,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name, "/aws/lambda/my-function");
                 assert_eq!(filter_pattern, None);
                 assert_eq!(start_time, Some(1609459200000));
@@ -360,14 +360,14 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents {
+            Some(Commands::FilterLogEvents {
                 log_group_name,
                 filter_pattern,
                 start_time,
                 end_time,
                 limit,
                 next_token,
-            } => {
+            }) => {
                 assert_eq!(log_group_name, "/aws/lambda/my-function");
                 assert_eq!(filter_pattern, Some("ERROR".to_string()));
                 assert_eq!(start_time, Some(1609459200000));
@@ -392,7 +392,7 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents { limit, .. } => {
+            Some(Commands::FilterLogEvents { limit, .. }) => {
                 assert_eq!(limit, 10);
             }
             _ => panic!("Expected FilterLogEvents command"),
@@ -413,7 +413,7 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents { limit, .. } => {
+            Some(Commands::FilterLogEvents { limit, .. }) => {
                 assert_eq!(limit, 1);
             }
             _ => panic!("Expected FilterLogEvents command"),
@@ -431,7 +431,7 @@ mod tests {
         .unwrap();
 
         match args.command {
-            Commands::FilterLogEvents { limit, .. } => {
+            Some(Commands::FilterLogEvents { limit, .. }) => {
                 assert_eq!(limit, 100);
             }
             _ => panic!("Expected FilterLogEvents command"),
@@ -458,5 +458,13 @@ mod tests {
             "101",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_no_subcommand() {
+        let args = Args::try_parse_from(["cw"]).unwrap();
+        assert!(args.command.is_none());
+        assert_eq!(args.region, None);
+        assert_eq!(args.profile, None);
     }
 }
