@@ -1,4 +1,4 @@
-use crate::models::{ListLogGroups, LogGroupType};
+use crate::models::{FilterLogEvents, FilteredLogEvent, ListLogGroups, LogGroupType};
 use anyhow::{Context, Result};
 use aws_sdk_cloudwatchlogs::Client;
 
@@ -56,6 +56,82 @@ pub async fn list_log_groups(
 
     Ok(ListLogGroups {
         log_groups,
+        next_token: response.next_token().map(String::from),
+    })
+}
+
+/// Filters log events from a CloudWatch log group
+///
+/// # Arguments
+///
+/// * `client` - AWS CloudWatch Logs client
+/// * `log_group_name` - The name of the log group to search
+/// * `filter_pattern` - Optional filter pattern to apply to the logs
+/// * `start_time` - Optional start time (Unix timestamp in milliseconds)
+/// * `end_time` - Optional end time (Unix timestamp in milliseconds)
+/// * `limit` - Maximum number of events to return (1-100)
+/// * `next_token` - Optional pagination token to start from
+///
+/// # Returns
+///
+/// A FilterLogEvents containing the filtered log events
+///
+/// # Errors
+///
+/// Returns an error if the AWS API call fails.
+pub async fn filter_log_events(
+    client: &Client,
+    log_group_name: String,
+    filter_pattern: Option<String>,
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+    limit: i32,
+    next_token: Option<String>,
+) -> Result<FilterLogEvents> {
+    let limit = limit.clamp(1, 100);
+
+    let mut request = client
+        .filter_log_events()
+        .log_group_name(log_group_name)
+        .limit(limit);
+
+    if let Some(pattern) = filter_pattern
+        && !pattern.is_empty()
+    {
+        request = request.filter_pattern(pattern);
+    }
+
+    if let Some(start) = start_time {
+        request = request.start_time(start);
+    }
+
+    if let Some(end) = end_time {
+        request = request.end_time(end);
+    }
+
+    if let Some(token) = next_token {
+        request = request.next_token(token);
+    }
+
+    let response = request
+        .send()
+        .await
+        .context("Failed to filter log events from CloudWatch Logs")?;
+
+    let mut events = Vec::new();
+
+    for event in response.events() {
+        events.push(FilteredLogEvent {
+            log_stream_name: event.log_stream_name().map(String::from),
+            timestamp: event.timestamp(),
+            message: event.message().map(String::from),
+            ingestion_time: event.ingestion_time(),
+            event_id: event.event_id().map(String::from),
+        });
+    }
+
+    Ok(FilterLogEvents {
+        events,
         next_token: response.next_token().map(String::from),
     })
 }
