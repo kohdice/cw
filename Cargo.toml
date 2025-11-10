@@ -1,0 +1,10 @@
+[package]
+name = "cw"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+authors = ["kohdice <kohdice.biz@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/kohdice/cw"
+
+[dependencies]
