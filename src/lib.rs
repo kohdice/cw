@@ -30,6 +30,29 @@ pub async fn run() -> Result<()> {
                 .context("Failed to serialize output to JSON")?;
             println!("{json_output}");
         }
+        cli::Commands::FilterLogEvents {
+            log_group_name,
+            filter_pattern,
+            start_time,
+            end_time,
+            limit,
+            next_token,
+        } => {
+            let output = aws::cloudwatch::filter_log_events(
+                &client,
+                log_group_name,
+                filter_pattern,
+                start_time,
+                end_time,
+                limit,
+                next_token,
+            )
+            .await?;
+
+            let json_output = serde_json::to_string_pretty(&output)
+                .context("Failed to serialize output to JSON")?;
+            println!("{json_output}");
+        }
     }
 
     Ok(())
