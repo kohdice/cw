@@ -53,6 +53,8 @@ pub struct App {
     current_page: usize,
     is_loading: bool,
     error_message: Option<String>,
+    current_time_range_end: Option<i64>,
+    previous_time_range_ends: Vec<Option<i64>>,
 }
 
 impl App {
@@ -75,6 +77,8 @@ impl App {
             current_page: 1,
             is_loading: false,
             error_message: None,
+            current_time_range_end: None,
+            previous_time_range_ends: Vec::new(),
         };
 
         app.load_log_groups(client, None).await?;
@@ -126,49 +130,61 @@ impl App {
     }
 
     async fn next_page(&mut self, client: &Client) -> Result<()> {
-        if let Some(token) = self.next_token.clone() {
-            self.previous_tokens.push(Some(token.clone()));
-            self.current_page += 1;
-
-            match self.view_mode {
-                ViewMode::GroupList => {
+        match self.view_mode {
+            ViewMode::GroupList => {
+                if let Some(token) = self.next_token.clone() {
+                    self.previous_tokens.push(Some(token.clone()));
+                    self.current_page += 1;
                     self.load_log_groups(client, Some(token)).await?;
                 }
-                ViewMode::EventList => {
-                    if let Some(log_group) = self.selected_log_group.clone() {
-                        self.load_log_events(client, &log_group, Some(token))
-                            .await?;
-                    }
+            }
+            ViewMode::EventList => {
+                // For event list, use time-range-based pagination
+                // Always allow going to next page (older logs)
+                if let Some(log_group) = self.selected_log_group.clone() {
+                    // Save current end time for going back
+                    self.previous_time_range_ends
+                        .push(self.current_time_range_end);
+                    self.current_page += 1;
+
+                    // Load older logs (current_time_range_end becomes the new end_time)
+                    self.load_log_events(client, &log_group, self.current_time_range_end)
+                        .await?;
                 }
-                ViewMode::EventDetail => {
-                    // No pagination in detail view
-                }
+            }
+            ViewMode::EventDetail => {
+                // No pagination in detail view
             }
         }
         Ok(())
     }
 
     async fn previous_page(&mut self, client: &Client) -> Result<()> {
-        if self.previous_tokens.pop().is_some() {
-            self.current_page = self.current_page.saturating_sub(1).max(1);
-            let prev_token = if self.previous_tokens.is_empty() {
-                None
-            } else {
-                self.previous_tokens.last().cloned().flatten()
-            };
-
-            match self.view_mode {
-                ViewMode::GroupList => {
+        match self.view_mode {
+            ViewMode::GroupList => {
+                if self.previous_tokens.pop().is_some() {
+                    self.current_page = self.current_page.saturating_sub(1).max(1);
+                    let prev_token = if self.previous_tokens.is_empty() {
+                        None
+                    } else {
+                        self.previous_tokens.last().cloned().flatten()
+                    };
                     self.load_log_groups(client, prev_token).await?;
                 }
-                ViewMode::EventList => {
+            }
+            ViewMode::EventList => {
+                if let Some(prev_time_range_end) = self.previous_time_range_ends.pop() {
+                    self.current_page = self.current_page.saturating_sub(1).max(1);
+
                     if let Some(log_group) = self.selected_log_group.clone() {
-                        self.load_log_events(client, &log_group, prev_token).await?;
+                        // Load newer logs (go back to previous time range)
+                        self.load_log_events(client, &log_group, prev_time_range_end)
+                            .await?;
                     }
                 }
-                ViewMode::EventDetail => {
-                    // No pagination in detail view
-                }
+            }
+            ViewMode::EventDetail => {
+                // No pagination in detail view
             }
         }
         Ok(())
@@ -178,6 +194,8 @@ impl App {
         // Reset pagination when applying filter
         self.next_token = None;
         self.previous_tokens.clear();
+        self.current_time_range_end = None;
+        self.previous_time_range_ends.clear();
         self.current_page = 1;
 
         // Reload log groups with the filter
@@ -190,10 +208,28 @@ impl App {
         &mut self,
         client: &Client,
         log_group_name: &str,
-        token: Option<String>,
+        time_range_end: Option<i64>,
     ) -> Result<()> {
         self.is_loading = true;
         self.error_message = None;
+
+        // Calculate time range: 1 hour window
+        const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+
+        let (start_time, end_time) = if let Some(end) = time_range_end {
+            // For pagination: end is specified, start is 1 hour before
+            (Some(end - ONE_HOUR_MS), Some(end))
+        } else {
+            // First page: get last 1 hour (end = now, start = 1 hour ago)
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            (Some(now - ONE_HOUR_MS), Some(now))
+        };
+
+        // Store the current time range for pagination
+        self.current_time_range_end = start_time; // Next page will use this as end_time
 
         let filter_pattern = if self.log_event_filter.is_empty() {
             None
@@ -205,10 +241,10 @@ impl App {
             client,
             log_group_name.to_string(),
             filter_pattern,
-            None, // start_time
-            None, // end_time
+            start_time,
+            end_time,
             50,   // limit
-            token,
+            None, // Don't use next_token for time-based pagination
         )
         .await;
 
@@ -228,7 +264,12 @@ impl App {
 
                 // Sort by timestamp descending (newest first)
                 self.log_events
-                    .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+                    .sort_by(|a, b| match (b.timestamp, a.timestamp) {
+                        (Some(b_ts), Some(a_ts)) => b_ts.cmp(&a_ts),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    });
 
                 self.next_token = output.next_token.clone();
 
@@ -267,9 +308,11 @@ impl App {
                     self.log_event_filter.clear();
                     self.next_token = None;
                     self.previous_tokens.clear();
+                    self.current_time_range_end = None;
+                    self.previous_time_range_ends.clear();
                     self.current_page = 1;
 
-                    // Load log events
+                    // Load log events (None = get latest 1 hour)
                     self.load_log_events(client, &log_group_name, None).await?;
                 }
             }
@@ -303,6 +346,8 @@ impl App {
                 self.log_event_filter.clear();
                 self.next_token = None;
                 self.previous_tokens.clear();
+                self.current_time_range_end = None;
+                self.previous_time_range_ends.clear();
                 self.current_page = 1;
                 self.update_selection_after_filter();
             }
@@ -514,6 +559,8 @@ async fn run_app<B: ratatui::backend::Backend>(
                                     // Reset pagination when applying filter
                                     app.next_token = None;
                                     app.previous_tokens.clear();
+                                    app.current_time_range_end = None;
+                                    app.previous_time_range_ends.clear();
                                     app.current_page = 1;
                                     let _ = app.load_log_events(client, &log_group, None).await;
                                 }
@@ -553,13 +600,22 @@ async fn run_app<B: ratatui::backend::Backend>(
                         }
                     }
                     KeyCode::Char('n') => {
-                        if app.view_mode != ViewMode::EventDetail && app.next_token.is_some() {
+                        let can_go_next = match app.view_mode {
+                            ViewMode::GroupList => app.next_token.is_some(),
+                            ViewMode::EventList => true, // Can always go to older logs
+                            ViewMode::EventDetail => false,
+                        };
+                        if can_go_next {
                             let _ = app.next_page(client).await;
                         }
                     }
                     KeyCode::Char('p') => {
-                        if app.view_mode != ViewMode::EventDetail && !app.previous_tokens.is_empty()
-                        {
+                        let can_go_prev = match app.view_mode {
+                            ViewMode::GroupList => !app.previous_tokens.is_empty(),
+                            ViewMode::EventList => !app.previous_time_range_ends.is_empty(),
+                            ViewMode::EventDetail => false,
+                        };
+                        if can_go_prev {
                             let _ = app.previous_page(client).await;
                         }
                     }
@@ -584,6 +640,8 @@ async fn run_app<B: ratatui::backend::Backend>(
                                         if let Some(log_group) = app.selected_log_group.clone() {
                                             app.next_token = None;
                                             app.previous_tokens.clear();
+                                            app.current_time_range_end = None;
+                                            app.previous_time_range_ends.clear();
                                             app.current_page = 1;
                                             let _ =
                                                 app.load_log_events(client, &log_group, None).await;
@@ -919,14 +977,9 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                 }
             ),
             ViewMode::EventList => format!(
-                "f: Filter | s: Search | Esc: Clear/Back | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
-                if !app.previous_tokens.is_empty() {
+                "f: Filter | s: Search | Esc: Clear/Back | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{} | n: Next",
+                if !app.previous_time_range_ends.is_empty() {
                     " | p: Prev"
-                } else {
-                    ""
-                },
-                if app.next_token.is_some() {
-                    " | n: Next"
                 } else {
                     ""
                 }
@@ -949,14 +1002,9 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                 }
             ),
             ViewMode::EventList => format!(
-                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Enter: Select | Esc: Back | q: Quit{}{}",
-                if !app.previous_tokens.is_empty() {
+                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Enter: Select | Esc: Back | q: Quit{} | n: Next page",
+                if !app.previous_time_range_ends.is_empty() {
                     " | p: Prev page"
-                } else {
-                    ""
-                },
-                if app.next_token.is_some() {
-                    " | n: Next page"
                 } else {
                     ""
                 }
@@ -1181,31 +1229,14 @@ fn format_log_message(message: &str) -> String {
 }
 
 fn format_timestamp(timestamp_ms: i64) -> String {
-    use std::time::{Duration, UNIX_EPOCH};
+    use chrono::{DateTime, Utc};
 
-    let duration = Duration::from_millis(timestamp_ms as u64);
-    let datetime = UNIX_EPOCH + duration;
-
-    match datetime.duration_since(UNIX_EPOCH) {
-        Ok(d) => {
-            let secs = d.as_secs();
-            let days = secs / 86400;
-            let hours = (secs % 86400) / 3600;
-            let minutes = (secs % 3600) / 60;
-            let seconds = secs % 60;
-
-            // Simple approximation: days since epoch to year/month/day
-            let years = 1970 + days / 365;
-            let remaining_days = days % 365;
-            let months = remaining_days / 30 + 1;
-            let day_of_month = remaining_days % 30 + 1;
-
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                years, months, day_of_month, hours, minutes, seconds
-            )
+    match DateTime::from_timestamp_millis(timestamp_ms) {
+        Some(dt) => {
+            let local_dt: DateTime<Utc> = dt;
+            local_dt.format("%Y-%m-%d %H:%M:%S").to_string()
         }
-        Err(_) => "N/A".to_string(),
+        None => "N/A".to_string(),
     }
 }
 
