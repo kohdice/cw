@@ -15,20 +15,37 @@ use ratatui::{
 };
 use std::io::{self, stdout};
 
+#[derive(Debug, Clone, PartialEq)]
+enum ViewMode {
+    LogGroupList,
+    LogEventList,
+}
+
 #[derive(Debug, Clone)]
 struct LogGroup {
     name: String,
     stored_bytes: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+struct LogEvent {
+    log_stream_name: String,
+    timestamp: Option<i64>,
+    message: String,
+}
+
 pub struct App {
+    view_mode: ViewMode,
     log_groups: Vec<LogGroup>,
+    log_events: Vec<LogEvent>,
     list_state: ListState,
     should_quit: bool,
+    selected_log_group: Option<String>,
     search_mode: bool,
     search_query: String,
     filter_mode: bool,
-    filter_query: String,
+    log_group_filter: String,
+    log_event_filter: String,
     next_token: Option<String>,
     previous_tokens: Vec<Option<String>>,
     current_page: usize,
@@ -39,13 +56,17 @@ pub struct App {
 impl App {
     async fn new(client: &Client) -> Result<Self> {
         let mut app = Self {
+            view_mode: ViewMode::LogGroupList,
             log_groups: Vec::new(),
+            log_events: Vec::new(),
             list_state: ListState::default(),
             should_quit: false,
+            selected_log_group: None,
             search_mode: false,
             search_query: String::new(),
             filter_mode: false,
-            filter_query: String::new(),
+            log_group_filter: String::new(),
+            log_event_filter: String::new(),
             next_token: None,
             previous_tokens: Vec::new(),
             current_page: 1,
@@ -61,10 +82,10 @@ impl App {
         self.is_loading = true;
         self.error_message = None;
 
-        let pattern = if self.filter_query.is_empty() {
+        let pattern = if self.log_group_filter.is_empty() {
             None
         } else {
-            Some(self.filter_query.clone())
+            Some(self.log_group_filter.clone())
         };
 
         let result = crate::aws::cloudwatch::list_log_groups(client, pattern, 50, token).await;
@@ -105,7 +126,18 @@ impl App {
         if let Some(token) = self.next_token.clone() {
             self.previous_tokens.push(Some(token.clone()));
             self.current_page += 1;
-            self.load_log_groups(client, Some(token)).await?;
+
+            match self.view_mode {
+                ViewMode::LogGroupList => {
+                    self.load_log_groups(client, Some(token)).await?;
+                }
+                ViewMode::LogEventList => {
+                    if let Some(log_group) = self.selected_log_group.clone() {
+                        self.load_log_events(client, &log_group, Some(token))
+                            .await?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -118,7 +150,17 @@ impl App {
             } else {
                 self.previous_tokens.last().cloned().flatten()
             };
-            self.load_log_groups(client, prev_token).await?;
+
+            match self.view_mode {
+                ViewMode::LogGroupList => {
+                    self.load_log_groups(client, prev_token).await?;
+                }
+                ViewMode::LogEventList => {
+                    if let Some(log_group) = self.selected_log_group.clone() {
+                        self.load_log_events(client, &log_group, prev_token).await?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -135,6 +177,114 @@ impl App {
         Ok(())
     }
 
+    async fn load_log_events(
+        &mut self,
+        client: &Client,
+        log_group_name: &str,
+        token: Option<String>,
+    ) -> Result<()> {
+        self.is_loading = true;
+        self.error_message = None;
+
+        let filter_pattern = if self.log_event_filter.is_empty() {
+            None
+        } else {
+            Some(self.log_event_filter.clone())
+        };
+
+        let result = crate::aws::cloudwatch::filter_log_events(
+            client,
+            log_group_name.to_string(),
+            filter_pattern,
+            None, // start_time
+            None, // end_time
+            50,   // limit
+            token,
+        )
+        .await;
+
+        self.is_loading = false;
+
+        match result {
+            Ok(output) => {
+                self.log_events = output
+                    .events
+                    .iter()
+                    .map(|event| LogEvent {
+                        log_stream_name: event.log_stream_name.clone().unwrap_or_default(),
+                        timestamp: event.timestamp,
+                        message: event.message.clone().unwrap_or_default(),
+                    })
+                    .collect();
+
+                // Sort by timestamp descending (newest first)
+                self.log_events
+                    .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+                self.next_token = output.next_token.clone();
+
+                if !self.log_events.is_empty() {
+                    self.list_state.select(Some(0));
+                } else {
+                    self.list_state.select(None);
+                }
+
+                Ok(())
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to load log events: {}", e));
+                self.log_events.clear();
+                self.list_state.select(None);
+                Err(e)
+            }
+        }
+    }
+
+    async fn select(&mut self, client: &Client) -> Result<()> {
+        match self.view_mode {
+            ViewMode::LogGroupList => {
+                let filtered = self.filtered_log_groups();
+                if let Some(i) = self.list_state.selected()
+                    && i < filtered.len()
+                {
+                    let log_group_name = filtered[i].name.clone();
+
+                    self.selected_log_group = Some(log_group_name.clone());
+
+                    // Switch to log event view
+                    self.view_mode = ViewMode::LogEventList;
+                    self.search_query.clear();
+                    self.search_mode = false;
+                    self.log_event_filter.clear();
+                    self.next_token = None;
+                    self.previous_tokens.clear();
+                    self.current_page = 1;
+
+                    // Load log events
+                    self.load_log_events(client, &log_group_name, None).await?;
+                }
+            }
+            ViewMode::LogEventList => {
+                // Could add detail view here in the future
+            }
+        }
+        Ok(())
+    }
+
+    fn go_back(&mut self) {
+        if self.view_mode == ViewMode::LogEventList {
+            self.view_mode = ViewMode::LogGroupList;
+            self.log_events.clear();
+            self.search_query.clear();
+            self.search_mode = false;
+            self.log_event_filter.clear();
+            self.next_token = None;
+            self.previous_tokens.clear();
+            self.current_page = 1;
+            self.update_selection_after_filter();
+        }
+    }
+
     fn filtered_log_groups(&self) -> Vec<&LogGroup> {
         if self.search_query.is_empty() {
             self.log_groups.iter().collect()
@@ -147,8 +297,26 @@ impl App {
         }
     }
 
+    fn filtered_log_events(&self) -> Vec<&LogEvent> {
+        if self.search_query.is_empty() {
+            self.log_events.iter().collect()
+        } else {
+            let query = self.search_query.to_lowercase();
+            self.log_events
+                .iter()
+                .filter(|event| {
+                    event.message.to_lowercase().contains(&query)
+                        || event.log_stream_name.to_lowercase().contains(&query)
+                })
+                .collect()
+        }
+    }
+
     fn update_selection_after_filter(&mut self) {
-        let filtered_count = self.filtered_log_groups().len();
+        let filtered_count = match self.view_mode {
+            ViewMode::LogGroupList => self.filtered_log_groups().len(),
+            ViewMode::LogEventList => self.filtered_log_events().len(),
+        };
 
         if filtered_count == 0 {
             self.list_state.select(None);
@@ -162,7 +330,10 @@ impl App {
     }
 
     fn next_filtered(&mut self) {
-        let filtered_count = self.filtered_log_groups().len();
+        let filtered_count = match self.view_mode {
+            ViewMode::LogGroupList => self.filtered_log_groups().len(),
+            ViewMode::LogEventList => self.filtered_log_events().len(),
+        };
 
         if filtered_count == 0 {
             return;
@@ -182,7 +353,10 @@ impl App {
     }
 
     fn previous_filtered(&mut self) {
-        let filtered_count = self.filtered_log_groups().len();
+        let filtered_count = match self.view_mode {
+            ViewMode::LogGroupList => self.filtered_log_groups().len(),
+            ViewMode::LogEventList => self.filtered_log_events().len(),
+        };
 
         if filtered_count == 0 {
             return;
@@ -293,18 +467,40 @@ async fn run_app<B: ratatui::backend::Backend>(
                 match key.code {
                     KeyCode::Esc => {
                         app.filter_mode = false;
-                        app.filter_query.clear();
+                        match app.view_mode {
+                            ViewMode::LogGroupList => app.log_group_filter.clear(),
+                            ViewMode::LogEventList => app.log_event_filter.clear(),
+                        }
                     }
                     KeyCode::Enter => {
                         app.filter_mode = false;
-                        let _ = app.apply_filter(client).await;
+                        match app.view_mode {
+                            ViewMode::LogGroupList => {
+                                let _ = app.apply_filter(client).await;
+                            }
+                            ViewMode::LogEventList => {
+                                if let Some(log_group) = app.selected_log_group.clone() {
+                                    // Reset pagination when applying filter
+                                    app.next_token = None;
+                                    app.previous_tokens.clear();
+                                    app.current_page = 1;
+                                    let _ = app.load_log_events(client, &log_group, None).await;
+                                }
+                            }
+                        }
                     }
-                    KeyCode::Char(c) => {
-                        app.filter_query.push(c);
-                    }
-                    KeyCode::Backspace => {
-                        app.filter_query.pop();
-                    }
+                    KeyCode::Char(c) => match app.view_mode {
+                        ViewMode::LogGroupList => app.log_group_filter.push(c),
+                        ViewMode::LogEventList => app.log_event_filter.push(c),
+                    },
+                    KeyCode::Backspace => match app.view_mode {
+                        ViewMode::LogGroupList => {
+                            app.log_group_filter.pop();
+                        }
+                        ViewMode::LogEventList => {
+                            app.log_event_filter.pop();
+                        }
+                    },
                     _ => {}
                 }
             } else {
@@ -329,12 +525,32 @@ async fn run_app<B: ratatui::backend::Backend>(
                         }
                     }
                     KeyCode::Esc => {
-                        if !app.filter_query.is_empty() {
-                            app.filter_query.clear();
-                            let _ = app.apply_filter(client).await;
+                        let current_filter_empty = match app.view_mode {
+                            ViewMode::LogGroupList => app.log_group_filter.is_empty(),
+                            ViewMode::LogEventList => app.log_event_filter.is_empty(),
+                        };
+
+                        if !current_filter_empty {
+                            match app.view_mode {
+                                ViewMode::LogGroupList => {
+                                    app.log_group_filter.clear();
+                                    let _ = app.apply_filter(client).await;
+                                }
+                                ViewMode::LogEventList => {
+                                    app.log_event_filter.clear();
+                                    if let Some(log_group) = app.selected_log_group.clone() {
+                                        app.next_token = None;
+                                        app.previous_tokens.clear();
+                                        app.current_page = 1;
+                                        let _ = app.load_log_events(client, &log_group, None).await;
+                                    }
+                                }
+                            }
                         } else if !app.search_query.is_empty() {
                             app.search_query.clear();
                             app.update_selection_after_filter();
+                        } else if app.view_mode == ViewMode::LogEventList {
+                            app.go_back();
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -342,6 +558,9 @@ async fn run_app<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         app.previous_filtered();
+                    }
+                    KeyCode::Enter => {
+                        let _ = app.select(client).await;
                     }
                     _ => {}
                 }
@@ -357,8 +576,12 @@ async fn run_app<B: ratatui::backend::Backend>(
 }
 
 fn ui(f: &mut Frame, app: &mut App) {
-    let chunks = if app.search_mode || !app.search_query.is_empty() || !app.filter_query.is_empty()
-    {
+    let current_filter = match app.view_mode {
+        ViewMode::LogGroupList => &app.log_group_filter,
+        ViewMode::LogEventList => &app.log_event_filter,
+    };
+
+    let chunks = if app.search_mode || !app.search_query.is_empty() || !current_filter.is_empty() {
         Layout::default()
             .direction(Direction::Vertical)
             .margin(2)
@@ -383,12 +606,18 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     render_header(f, chunks[0], app);
 
-    if app.search_mode || !app.search_query.is_empty() || !app.filter_query.is_empty() {
+    if app.search_mode || !app.search_query.is_empty() || !current_filter.is_empty() {
         render_search_input(f, chunks[1], app);
-        render_log_group_list(f, chunks[2], app);
+        match app.view_mode {
+            ViewMode::LogGroupList => render_log_group_list(f, chunks[2], app),
+            ViewMode::LogEventList => render_log_event_list(f, chunks[2], app),
+        }
         render_footer(f, chunks[3], app);
     } else {
-        render_log_group_list(f, chunks[1], app);
+        match app.view_mode {
+            ViewMode::LogGroupList => render_log_group_list(f, chunks[1], app),
+            ViewMode::LogEventList => render_log_event_list(f, chunks[1], app),
+        }
         render_footer(f, chunks[2], app);
     }
 
@@ -399,13 +628,28 @@ fn ui(f: &mut Frame, app: &mut App) {
 }
 
 fn render_header(f: &mut Frame, area: Rect, app: &App) {
-    let title = if app.is_loading {
-        format!(
-            "CloudWatch Log Groups - Loading... (Page {})",
-            app.current_page
-        )
-    } else {
-        format!("CloudWatch Log Groups (Page {})", app.current_page)
+    let title = match app.view_mode {
+        ViewMode::LogGroupList => {
+            if app.is_loading {
+                format!(
+                    "CloudWatch Log Groups - Loading... (Page {})",
+                    app.current_page
+                )
+            } else {
+                format!("CloudWatch Log Groups (Page {})", app.current_page)
+            }
+        }
+        ViewMode::LogEventList => {
+            let log_group = app.selected_log_group.as_deref().unwrap_or("Unknown");
+            if app.is_loading {
+                format!(
+                    "Log Events in {} - Loading... (Page {})",
+                    log_group, app.current_page
+                )
+            } else {
+                format!("Log Events in {} (Page {})", log_group, app.current_page)
+            }
+        }
     };
 
     let header = Paragraph::new(title)
@@ -419,11 +663,16 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_search_input(f: &mut Frame, area: Rect, app: &App) {
+    let current_filter = match app.view_mode {
+        ViewMode::LogGroupList => &app.log_group_filter,
+        ViewMode::LogEventList => &app.log_event_filter,
+    };
+
     let (search_text, style, title) = if app.filter_mode {
         (
-            format!("Filter (AWS): {}█", app.filter_query),
+            format!("Filter: {}█", current_filter),
             Style::default().fg(Color::Blue),
-            "AWS Filter",
+            "Filter",
         )
     } else if app.search_mode {
         (
@@ -431,11 +680,11 @@ fn render_search_input(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Yellow),
             "Search",
         )
-    } else if !app.filter_query.is_empty() {
+    } else if !current_filter.is_empty() {
         (
-            format!("Filter (AWS): {}", app.filter_query),
+            format!("Filter: {}", current_filter),
             Style::default().fg(Color::Blue),
-            "AWS Filter",
+            "Filter",
         )
     } else if !app.search_query.is_empty() {
         (
@@ -517,37 +766,147 @@ fn render_log_group_list(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_stateful_widget(list, area, &mut app.list_state);
 }
 
-fn render_footer(f: &mut Frame, area: Rect, app: &App) {
-    let footer_text = if app.search_mode {
-        "Type to search | Enter: Exit search | Esc: Clear & Exit | ↑/↓: Navigate".to_string()
-    } else if !app.filter_query.is_empty() || !app.search_query.is_empty() {
+fn render_log_event_list(f: &mut Frame, area: Rect, app: &mut App) {
+    if let Some(error_msg) = &app.error_message {
+        let error = Paragraph::new(error_msg.as_str())
+            .style(Style::default().fg(Color::Red))
+            .block(Block::default().borders(Borders::ALL).title("Error"));
+        f.render_widget(error, area);
+        return;
+    }
+
+    let filtered_log_events: Vec<_> = app
+        .filtered_log_events()
+        .iter()
+        .map(|event| (*event).clone())
+        .collect();
+
+    let items: Vec<ListItem> = filtered_log_events
+        .iter()
+        .map(|event| {
+            let timestamp_display = if let Some(ts) = event.timestamp {
+                format_timestamp(ts)
+            } else {
+                "N/A".to_string()
+            };
+
+            // Truncate long messages for list view
+            let message_preview = if event.message.len() > 100 {
+                format!("{}...", &event.message[..100])
+            } else {
+                event.message.clone()
+            };
+
+            let content = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("[{}] ", timestamp_display),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Span::styled(&event.log_stream_name, Style::default().fg(Color::Cyan)),
+                ]),
+                Line::from(vec![Span::styled(
+                    message_preview,
+                    Style::default().fg(Color::White),
+                )]),
+            ];
+            ListItem::new(content)
+        })
+        .collect();
+
+    let title = if !app.search_query.is_empty() {
         format!(
-            "f: Filter | s: Search | Esc: Clear | ↑/k: Up | ↓/j: Down | q: Quit{}{}",
-            if !app.previous_tokens.is_empty() {
-                " | p: Prev"
-            } else {
-                ""
-            },
-            if app.next_token.is_some() {
-                " | n: Next"
-            } else {
-                ""
-            }
+            "Log Events ({}/{}) - Page {}",
+            filtered_log_events.len(),
+            app.log_events.len(),
+            app.current_page
         )
     } else {
         format!(
-            "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | q: Quit{}{}",
-            if !app.previous_tokens.is_empty() {
-                " | p: Prev page"
-            } else {
-                ""
-            },
-            if app.next_token.is_some() {
-                " | n: Next page"
-            } else {
-                ""
-            }
+            "Log Events ({}) - Page {}",
+            app.log_events.len(),
+            app.current_page
         )
+    };
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(">> ");
+
+    f.render_stateful_widget(list, area, &mut app.list_state);
+}
+
+fn render_footer(f: &mut Frame, area: Rect, app: &App) {
+    let current_filter = match app.view_mode {
+        ViewMode::LogGroupList => &app.log_group_filter,
+        ViewMode::LogEventList => &app.log_event_filter,
+    };
+
+    let footer_text = if app.search_mode {
+        "Type to search | Enter: Exit search | Esc: Clear & Exit | ↑/↓: Navigate".to_string()
+    } else if !current_filter.is_empty() || !app.search_query.is_empty() {
+        match app.view_mode {
+            ViewMode::LogGroupList => format!(
+                "f: Filter | s: Search | Esc: Clear | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
+                if !app.previous_tokens.is_empty() {
+                    " | p: Prev"
+                } else {
+                    ""
+                },
+                if app.next_token.is_some() {
+                    " | n: Next"
+                } else {
+                    ""
+                }
+            ),
+            ViewMode::LogEventList => format!(
+                "f: Filter | s: Search | Esc: Clear/Back | ↑/k: Up | ↓/j: Down | q: Quit{}{}",
+                if !app.previous_tokens.is_empty() {
+                    " | p: Prev"
+                } else {
+                    ""
+                },
+                if app.next_token.is_some() {
+                    " | n: Next"
+                } else {
+                    ""
+                }
+            ),
+        }
+    } else {
+        match app.view_mode {
+            ViewMode::LogGroupList => format!(
+                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
+                if !app.previous_tokens.is_empty() {
+                    " | p: Prev page"
+                } else {
+                    ""
+                },
+                if app.next_token.is_some() {
+                    " | n: Next page"
+                } else {
+                    ""
+                }
+            ),
+            ViewMode::LogEventList => format!(
+                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Esc: Back | q: Quit{}{}",
+                if !app.previous_tokens.is_empty() {
+                    " | p: Prev page"
+                } else {
+                    ""
+                },
+                if app.next_token.is_some() {
+                    " | n: Next page"
+                } else {
+                    ""
+                }
+            ),
+        }
     };
 
     let footer = Paragraph::new(footer_text)
@@ -600,8 +959,27 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         ])
         .split(area);
 
+    let (title_text, description_text, examples_text) = match app.view_mode {
+        ViewMode::LogGroupList => (
+            "CloudWatch Log Group Filter",
+            "Filter log groups using AWS CloudWatch pattern matching.\n\
+            Use regex patterns (^ for prefix, | for multiple patterns).",
+            "^/aws/lambda/         (prefix match)\n\
+            /aws/lambda/my-func   (exact match)\n\
+            ^/aws/lambda/|^/ecs/  (multiple patterns)",
+        ),
+        ViewMode::LogEventList => (
+            "CloudWatch Log Event Filter",
+            "Filter log events using AWS CloudWatch Logs filter pattern.\n\
+            Use pattern syntax to match log events.",
+            "[ERROR]               (contains ERROR)\n\
+            [level=ERROR]         (structured log)\n\
+            { $.level = \"ERROR\" }  (JSON filter)",
+        ),
+    };
+
     // Title
-    let title = Paragraph::new("CloudWatch Log Group Filter")
+    let title = Paragraph::new(title_text)
         .style(
             Style::default()
                 .fg(Color::Cyan)
@@ -612,26 +990,23 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
     f.render_widget(title, chunks[0]);
 
     // Description
-    let description = Paragraph::new(
-        "Filter log groups using AWS CloudWatch pattern matching.\n\
-        Use regex patterns (^ for prefix, | for multiple patterns).",
-    )
-    .style(Style::default().fg(Color::White))
-    .block(Block::default().borders(Borders::ALL).title("Description"));
+    let description = Paragraph::new(description_text)
+        .style(Style::default().fg(Color::White))
+        .block(Block::default().borders(Borders::ALL).title("Description"));
     f.render_widget(description, chunks[1]);
 
     // Examples
-    let examples = Paragraph::new(
-        "^/aws/lambda/         (prefix match)\n\
-        /aws/lambda/my-func   (exact match)\n\
-        ^/aws/lambda/|^/ecs/  (multiple patterns)",
-    )
-    .style(Style::default().fg(Color::Green))
-    .block(Block::default().borders(Borders::ALL).title("Examples"));
+    let examples = Paragraph::new(examples_text)
+        .style(Style::default().fg(Color::Green))
+        .block(Block::default().borders(Borders::ALL).title("Examples"));
     f.render_widget(examples, chunks[2]);
 
     // Input
-    let input_text = format!("{}█", app.filter_query);
+    let current_filter = match app.view_mode {
+        ViewMode::LogGroupList => &app.log_group_filter,
+        ViewMode::LogEventList => &app.log_event_filter,
+    };
+    let input_text = format!("{}█", current_filter);
     let input = Paragraph::new(input_text)
         .style(Style::default().fg(Color::Blue))
         .block(Block::default().borders(Borders::ALL).title("Pattern"));
@@ -650,6 +1025,35 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         .title(" Filter ")
         .title_alignment(ratatui::layout::Alignment::Center);
     f.render_widget(border, area);
+}
+
+fn format_timestamp(timestamp_ms: i64) -> String {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let duration = Duration::from_millis(timestamp_ms as u64);
+    let datetime = UNIX_EPOCH + duration;
+
+    match datetime.duration_since(UNIX_EPOCH) {
+        Ok(d) => {
+            let secs = d.as_secs();
+            let days = secs / 86400;
+            let hours = (secs % 86400) / 3600;
+            let minutes = (secs % 3600) / 60;
+            let seconds = secs % 60;
+
+            // Simple approximation: days since epoch to year/month/day
+            let years = 1970 + days / 365;
+            let remaining_days = days % 365;
+            let months = remaining_days / 30 + 1;
+            let day_of_month = remaining_days % 30 + 1;
+
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                years, months, day_of_month, hours, minutes, seconds
+            )
+        }
+        Err(_) => "N/A".to_string(),
+    }
 }
 
 fn format_bytes(bytes: i64) -> String {
