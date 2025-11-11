@@ -22,6 +22,13 @@ enum ViewMode {
     EventDetail,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum FilterField {
+    Pattern,
+    StartTime,
+    EndTime,
+}
+
 #[derive(Debug, Clone)]
 struct LogGroup {
     name: String,
@@ -46,8 +53,11 @@ pub struct App {
     search_mode: bool,
     search_query: String,
     filter_mode: bool,
+    filter_field: FilterField,
     log_group_filter: String,
     log_event_filter: String,
+    start_time_filter: String,
+    end_time_filter: String,
     next_token: Option<String>,
     previous_tokens: Vec<Option<String>>,
     current_page: usize,
@@ -70,8 +80,11 @@ impl App {
             search_mode: false,
             search_query: String::new(),
             filter_mode: false,
+            filter_field: FilterField::Pattern,
             log_group_filter: String::new(),
             log_event_filter: String::new(),
+            start_time_filter: String::new(),
+            end_time_filter: String::new(),
             next_token: None,
             previous_tokens: Vec::new(),
             current_page: 1,
@@ -213,14 +226,29 @@ impl App {
         self.is_loading = true;
         self.error_message = None;
 
-        // Calculate time range: 1 hour window
-        const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+        // Check if user has specified custom time filters
+        let user_start_time = parse_time_string(&self.start_time_filter);
+        let user_end_time = parse_time_string(&self.end_time_filter);
 
-        let (start_time, end_time) = if let Some(end) = time_range_end {
+        // Calculate time range
+        let (start_time, end_time) = if user_start_time.is_some() || user_end_time.is_some() {
+            // Use user-specified time range
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+
+            let end = user_end_time.unwrap_or(now);
+            let start = user_start_time;
+
+            (start, Some(end))
+        } else if let Some(end) = time_range_end {
             // For pagination: end is specified, start is 1 hour before
+            const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
             (Some(end - ONE_HOUR_MS), Some(end))
         } else {
             // First page: get last 1 hour (end = now, start = 1 hour ago)
+            const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -229,7 +257,10 @@ impl App {
         };
 
         // Store the current time range for pagination
-        self.current_time_range_end = start_time; // Next page will use this as end_time
+        // Don't update pagination range if user has custom filters
+        if user_start_time.is_none() && user_end_time.is_none() {
+            self.current_time_range_end = start_time; // Next page will use this as end_time
+        }
 
         let filter_pattern = if self.log_event_filter.is_empty() {
             None
@@ -306,6 +337,9 @@ impl App {
                     self.search_query.clear();
                     self.search_mode = false;
                     self.log_event_filter.clear();
+                    self.start_time_filter.clear();
+                    self.end_time_filter.clear();
+                    self.filter_field = FilterField::Pattern;
                     self.next_token = None;
                     self.previous_tokens.clear();
                     self.current_time_range_end = None;
@@ -344,6 +378,9 @@ impl App {
                 self.search_query.clear();
                 self.search_mode = false;
                 self.log_event_filter.clear();
+                self.start_time_filter.clear();
+                self.end_time_filter.clear();
+                self.filter_field = FilterField::Pattern;
                 self.next_token = None;
                 self.previous_tokens.clear();
                 self.current_time_range_end = None;
@@ -544,12 +581,36 @@ async fn run_app<B: ratatui::backend::Backend>(
                         app.filter_mode = false;
                         match app.view_mode {
                             ViewMode::GroupList => app.log_group_filter.clear(),
-                            ViewMode::EventList => app.log_event_filter.clear(),
+                            ViewMode::EventList => {
+                                app.log_event_filter.clear();
+                                app.start_time_filter.clear();
+                                app.end_time_filter.clear();
+                            }
                             ViewMode::EventDetail => {}
+                        }
+                        app.filter_field = FilterField::Pattern;
+                    }
+                    KeyCode::Tab => {
+                        if app.view_mode == ViewMode::EventList {
+                            app.filter_field = match app.filter_field {
+                                FilterField::Pattern => FilterField::StartTime,
+                                FilterField::StartTime => FilterField::EndTime,
+                                FilterField::EndTime => FilterField::Pattern,
+                            };
+                        }
+                    }
+                    KeyCode::BackTab => {
+                        if app.view_mode == ViewMode::EventList {
+                            app.filter_field = match app.filter_field {
+                                FilterField::Pattern => FilterField::EndTime,
+                                FilterField::StartTime => FilterField::Pattern,
+                                FilterField::EndTime => FilterField::StartTime,
+                            };
                         }
                     }
                     KeyCode::Enter => {
                         app.filter_mode = false;
+                        app.filter_field = FilterField::Pattern;
                         match app.view_mode {
                             ViewMode::GroupList => {
                                 let _ = app.apply_filter(client).await;
@@ -570,16 +631,28 @@ async fn run_app<B: ratatui::backend::Backend>(
                     }
                     KeyCode::Char(c) => match app.view_mode {
                         ViewMode::GroupList => app.log_group_filter.push(c),
-                        ViewMode::EventList => app.log_event_filter.push(c),
+                        ViewMode::EventList => match app.filter_field {
+                            FilterField::Pattern => app.log_event_filter.push(c),
+                            FilterField::StartTime => app.start_time_filter.push(c),
+                            FilterField::EndTime => app.end_time_filter.push(c),
+                        },
                         ViewMode::EventDetail => {}
                     },
                     KeyCode::Backspace => match app.view_mode {
                         ViewMode::GroupList => {
                             app.log_group_filter.pop();
                         }
-                        ViewMode::EventList => {
-                            app.log_event_filter.pop();
-                        }
+                        ViewMode::EventList => match app.filter_field {
+                            FilterField::Pattern => {
+                                app.log_event_filter.pop();
+                            }
+                            FilterField::StartTime => {
+                                app.start_time_filter.pop();
+                            }
+                            FilterField::EndTime => {
+                                app.end_time_filter.pop();
+                            }
+                        },
                         ViewMode::EventDetail => {}
                     },
                     _ => {}
@@ -637,6 +710,9 @@ async fn run_app<B: ratatui::backend::Backend>(
                                     }
                                     ViewMode::EventList => {
                                         app.log_event_filter.clear();
+                                        app.start_time_filter.clear();
+                                        app.end_time_filter.clear();
+                                        app.filter_field = FilterField::Pattern;
                                         if let Some(log_group) = app.selected_log_group.clone() {
                                             app.next_token = None;
                                             app.previous_tokens.clear();
@@ -1042,7 +1118,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 fn render_filter_modal(f: &mut Frame, app: &App) {
     use ratatui::widgets::Clear;
 
-    let area = centered_rect(80, 60, f.area());
+    let area = centered_rect(80, 70, f.area());
 
     // Clear the background area to make modal opaque
     f.render_widget(Clear, area);
@@ -1051,17 +1127,33 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
     let background = Block::default().style(Style::default().bg(Color::Black));
     f.render_widget(background, area);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints([
-            Constraint::Length(3), // Title
-            Constraint::Length(6), // Description
-            Constraint::Length(6), // Examples
-            Constraint::Length(3), // Input
-            Constraint::Length(1), // Footer
-        ])
-        .split(area);
+    let chunks = if app.view_mode == ViewMode::EventList {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(3), // Title
+                Constraint::Length(6), // Description
+                Constraint::Length(6), // Examples
+                Constraint::Length(3), // Pattern Input
+                Constraint::Length(3), // Start Time Input
+                Constraint::Length(3), // End Time Input
+                Constraint::Length(1), // Footer
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(3), // Title
+                Constraint::Length(6), // Description
+                Constraint::Length(6), // Examples
+                Constraint::Length(3), // Input
+                Constraint::Length(1), // Footer
+            ])
+            .split(area)
+    };
 
     let (title_text, description_text, examples_text) = match app.view_mode {
         ViewMode::GroupList => (
@@ -1074,11 +1166,12 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         ),
         ViewMode::EventList => (
             "CloudWatch Log Event Filter",
-            "Filter log events using AWS CloudWatch Logs filter pattern.\n\
-            Use pattern syntax to match log events.",
-            "[ERROR]               (contains ERROR)\n\
-            [level=ERROR]         (structured log)\n\
-            { $.level = \"ERROR\" }  (JSON filter)",
+            "Filter log events using pattern and time range.\n\
+            Pattern: AWS CloudWatch Logs filter syntax\n\
+            Period: Relative time (1h, 30m, 7d) or absolute (2025-01-01T10:00:00)",
+            "Pattern: [ERROR], [level=ERROR], { $.level = \"ERROR\" }\n\
+            Period: 1h (last hour), 30m (last 30 min), 2h30m (2.5 hours)\n\
+            Absolute: 2025-01-01, 2025-01-01T10:00:00",
         ),
         ViewMode::EventDetail => (
             "CloudWatch Log Event Filter",
@@ -1113,23 +1206,88 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Examples"));
     f.render_widget(examples, chunks[2]);
 
-    // Input
-    let current_filter = match app.view_mode {
-        ViewMode::GroupList => &app.log_group_filter,
-        ViewMode::EventList => &app.log_event_filter,
-        ViewMode::EventDetail => &app.log_event_filter,
-    };
-    let input_text = format!("{}█", current_filter);
-    let input = Paragraph::new(input_text)
-        .style(Style::default().fg(Color::Blue))
-        .block(Block::default().borders(Borders::ALL).title("Pattern"));
-    f.render_widget(input, chunks[3]);
+    // Input fields
+    if app.view_mode == ViewMode::EventList {
+        // Pattern Input
+        let pattern_style = if app.filter_field == FilterField::Pattern {
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let pattern_text = if app.filter_field == FilterField::Pattern {
+            format!("{}█", app.log_event_filter)
+        } else {
+            app.log_event_filter.clone()
+        };
+        let pattern_input = Paragraph::new(pattern_text)
+            .style(pattern_style)
+            .block(Block::default().borders(Borders::ALL).title("Pattern"));
+        f.render_widget(pattern_input, chunks[3]);
 
-    // Footer
-    let footer = Paragraph::new("Enter: Apply Filter | Esc: Cancel | Type to enter pattern")
-        .style(Style::default().fg(Color::Gray))
-        .alignment(ratatui::layout::Alignment::Center);
-    f.render_widget(footer, chunks[4]);
+        // Start Time Input
+        let start_time_style = if app.filter_field == FilterField::StartTime {
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let start_time_text = if app.filter_field == FilterField::StartTime {
+            format!("{}█", app.start_time_filter)
+        } else {
+            app.start_time_filter.clone()
+        };
+        let start_time_input = Paragraph::new(start_time_text)
+            .style(start_time_style)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Start Time (e.g., 1h, 2025-01-01T10:00:00)"),
+            );
+        f.render_widget(start_time_input, chunks[4]);
+
+        // End Time Input
+        let end_time_style = if app.filter_field == FilterField::EndTime {
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let end_time_text = if app.filter_field == FilterField::EndTime {
+            format!("{}█", app.end_time_filter)
+        } else {
+            app.end_time_filter.clone()
+        };
+        let end_time_input = Paragraph::new(end_time_text).style(end_time_style).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("End Time (e.g., now, 2025-01-01T12:00:00)"),
+        );
+        f.render_widget(end_time_input, chunks[5]);
+
+        // Footer
+        let footer = Paragraph::new("Enter: Apply | Esc: Cancel | Tab: Next field | Type to enter")
+            .style(Style::default().fg(Color::Gray))
+            .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(footer, chunks[6]);
+    } else {
+        // GroupList: Single input field
+        let current_filter = &app.log_group_filter;
+        let input_text = format!("{}█", current_filter);
+        let input = Paragraph::new(input_text)
+            .style(Style::default().fg(Color::Blue))
+            .block(Block::default().borders(Borders::ALL).title("Pattern"));
+        f.render_widget(input, chunks[3]);
+
+        // Footer
+        let footer = Paragraph::new("Enter: Apply Filter | Esc: Cancel | Type to enter pattern")
+            .style(Style::default().fg(Color::Gray))
+            .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(footer, chunks[4]);
+    }
 
     // Render the modal border
     let border = Block::default()
@@ -1256,5 +1414,213 @@ fn format_bytes(bytes: i64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+/// Parse time string and return Unix timestamp in milliseconds
+/// Supports:
+/// - Relative time: "1h", "30m", "7d", "2h30m" (from now)
+/// - Absolute time: "2025-01-01", "2025-01-01T10:00:00"
+/// - Special: "now"
+fn parse_time_string(time_str: &str) -> Option<i64> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+
+    let time_str = time_str.trim();
+
+    if time_str.is_empty() {
+        return None;
+    }
+
+    // Handle "now"
+    if time_str.eq_ignore_ascii_case("now") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as i64;
+        return Some(now);
+    }
+
+    // Try to parse as relative time (e.g., "1h", "30m", "7d", "2h30m")
+    if let Some(millis) = parse_relative_time(time_str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as i64;
+        return Some(now - millis);
+    }
+
+    // Try to parse as ISO 8601 datetime with timezone
+    if let Ok(dt) = DateTime::parse_from_rfc3339(time_str) {
+        return Some(dt.timestamp_millis());
+    }
+
+    // Try to parse as naive datetime (assume UTC)
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H:%M:%S") {
+        let dt: DateTime<Utc> = DateTime::from_naive_utc_and_offset(ndt, Utc);
+        return Some(dt.timestamp_millis());
+    }
+
+    // Try to parse as date only (assume 00:00:00 UTC)
+    if let Ok(nd) = NaiveDate::parse_from_str(time_str, "%Y-%m-%d") {
+        let ndt = nd.and_hms_opt(0, 0, 0)?;
+        let dt: DateTime<Utc> = DateTime::from_naive_utc_and_offset(ndt, Utc);
+        return Some(dt.timestamp_millis());
+    }
+
+    None
+}
+
+/// Parse relative time string and return milliseconds
+/// Examples: "1h" -> 3600000, "30m" -> 1800000, "2h30m" -> 9000000
+fn parse_relative_time(time_str: &str) -> Option<i64> {
+    let mut total_ms: i64 = 0;
+    let mut current_num = String::new();
+
+    for ch in time_str.chars() {
+        if ch.is_ascii_digit() {
+            current_num.push(ch);
+        } else if !current_num.is_empty() {
+            let num: i64 = current_num.parse().ok()?;
+            current_num.clear();
+
+            let multiplier = match ch.to_ascii_lowercase() {
+                'd' => 24 * 60 * 60 * 1000, // days
+                'h' => 60 * 60 * 1000,      // hours
+                'm' => 60 * 1000,           // minutes
+                's' => 1000,                // seconds
+                _ => return None,
+            };
+
+            total_ms += num * multiplier;
+        } else {
+            return None;
+        }
+    }
+
+    if total_ms > 0 { Some(total_ms) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_relative_time_hours() {
+        assert_eq!(parse_relative_time("1h"), Some(3600000));
+        assert_eq!(parse_relative_time("2h"), Some(7200000));
+        assert_eq!(parse_relative_time("24h"), Some(86400000));
+    }
+
+    #[test]
+    fn test_parse_relative_time_minutes() {
+        assert_eq!(parse_relative_time("1m"), Some(60000));
+        assert_eq!(parse_relative_time("30m"), Some(1800000));
+        assert_eq!(parse_relative_time("60m"), Some(3600000));
+    }
+
+    #[test]
+    fn test_parse_relative_time_days() {
+        assert_eq!(parse_relative_time("1d"), Some(86400000));
+        assert_eq!(parse_relative_time("7d"), Some(604800000));
+    }
+
+    #[test]
+    fn test_parse_relative_time_seconds() {
+        assert_eq!(parse_relative_time("1s"), Some(1000));
+        assert_eq!(parse_relative_time("60s"), Some(60000));
+    }
+
+    #[test]
+    fn test_parse_relative_time_combined() {
+        assert_eq!(parse_relative_time("1h30m"), Some(5400000)); // 90 minutes
+        assert_eq!(parse_relative_time("2h30m"), Some(9000000)); // 150 minutes
+        assert_eq!(parse_relative_time("1d12h"), Some(129600000)); // 36 hours
+    }
+
+    #[test]
+    fn test_parse_relative_time_invalid() {
+        assert_eq!(parse_relative_time(""), None);
+        assert_eq!(parse_relative_time("invalid"), None);
+        assert_eq!(parse_relative_time("1x"), None);
+        assert_eq!(parse_relative_time("h"), None);
+    }
+
+    #[test]
+    fn test_parse_time_string_relative() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        // Test 1 hour ago
+        if let Some(ts) = parse_time_string("1h") {
+            let diff = now - ts;
+            assert!((diff - 3600000).abs() < 1000); // Within 1 second tolerance
+        } else {
+            panic!("Failed to parse '1h'");
+        }
+
+        // Test 30 minutes ago
+        if let Some(ts) = parse_time_string("30m") {
+            let diff = now - ts;
+            assert!((diff - 1800000).abs() < 1000);
+        } else {
+            panic!("Failed to parse '30m'");
+        }
+    }
+
+    #[test]
+    fn test_parse_time_string_now() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        if let Some(ts) = parse_time_string("now") {
+            assert!((ts - now).abs() < 1000); // Within 1 second
+        } else {
+            panic!("Failed to parse 'now'");
+        }
+
+        if let Some(ts) = parse_time_string("NOW") {
+            assert!((ts - now).abs() < 1000);
+        } else {
+            panic!("Failed to parse 'NOW'");
+        }
+    }
+
+    #[test]
+    fn test_parse_time_string_absolute_date() {
+        use chrono::{TimeZone, Utc};
+
+        let expected = Utc
+            .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parse_time_string("2025-01-01"), Some(expected));
+    }
+
+    #[test]
+    fn test_parse_time_string_absolute_datetime() {
+        use chrono::{TimeZone, Utc};
+
+        let expected = Utc
+            .with_ymd_and_hms(2025, 1, 1, 10, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parse_time_string("2025-01-01T10:30:00"), Some(expected));
+    }
+
+    #[test]
+    fn test_parse_time_string_empty() {
+        assert_eq!(parse_time_string(""), None);
+        assert_eq!(parse_time_string("   "), None);
+    }
+
+    #[test]
+    fn test_parse_time_string_invalid() {
+        assert_eq!(parse_time_string("invalid"), None);
+        assert_eq!(parse_time_string("2025-13-01"), None); // Invalid month
+        assert_eq!(parse_time_string("not-a-date"), None);
     }
 }
