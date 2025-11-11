@@ -17,8 +17,9 @@ use std::io::{self, stdout};
 
 #[derive(Debug, Clone, PartialEq)]
 enum ViewMode {
-    LogGroupList,
-    LogEventList,
+    GroupList,
+    EventList,
+    EventDetail,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +42,7 @@ pub struct App {
     list_state: ListState,
     should_quit: bool,
     selected_log_group: Option<String>,
+    selected_log_event: Option<LogEvent>,
     search_mode: bool,
     search_query: String,
     filter_mode: bool,
@@ -56,12 +58,13 @@ pub struct App {
 impl App {
     async fn new(client: &Client) -> Result<Self> {
         let mut app = Self {
-            view_mode: ViewMode::LogGroupList,
+            view_mode: ViewMode::GroupList,
             log_groups: Vec::new(),
             log_events: Vec::new(),
             list_state: ListState::default(),
             should_quit: false,
             selected_log_group: None,
+            selected_log_event: None,
             search_mode: false,
             search_query: String::new(),
             filter_mode: false,
@@ -128,14 +131,17 @@ impl App {
             self.current_page += 1;
 
             match self.view_mode {
-                ViewMode::LogGroupList => {
+                ViewMode::GroupList => {
                     self.load_log_groups(client, Some(token)).await?;
                 }
-                ViewMode::LogEventList => {
+                ViewMode::EventList => {
                     if let Some(log_group) = self.selected_log_group.clone() {
                         self.load_log_events(client, &log_group, Some(token))
                             .await?;
                     }
+                }
+                ViewMode::EventDetail => {
+                    // No pagination in detail view
                 }
             }
         }
@@ -152,13 +158,16 @@ impl App {
             };
 
             match self.view_mode {
-                ViewMode::LogGroupList => {
+                ViewMode::GroupList => {
                     self.load_log_groups(client, prev_token).await?;
                 }
-                ViewMode::LogEventList => {
+                ViewMode::EventList => {
                     if let Some(log_group) = self.selected_log_group.clone() {
                         self.load_log_events(client, &log_group, prev_token).await?;
                     }
+                }
+                ViewMode::EventDetail => {
+                    // No pagination in detail view
                 }
             }
         }
@@ -242,7 +251,7 @@ impl App {
 
     async fn select(&mut self, client: &Client) -> Result<()> {
         match self.view_mode {
-            ViewMode::LogGroupList => {
+            ViewMode::GroupList => {
                 let filtered = self.filtered_log_groups();
                 if let Some(i) = self.list_state.selected()
                     && i < filtered.len()
@@ -252,7 +261,7 @@ impl App {
                     self.selected_log_group = Some(log_group_name.clone());
 
                     // Switch to log event view
-                    self.view_mode = ViewMode::LogEventList;
+                    self.view_mode = ViewMode::EventList;
                     self.search_query.clear();
                     self.search_mode = false;
                     self.log_event_filter.clear();
@@ -264,24 +273,42 @@ impl App {
                     self.load_log_events(client, &log_group_name, None).await?;
                 }
             }
-            ViewMode::LogEventList => {
-                // Could add detail view here in the future
+            ViewMode::EventList => {
+                let filtered = self.filtered_log_events();
+                if let Some(i) = self.list_state.selected()
+                    && i < filtered.len()
+                {
+                    self.selected_log_event = Some(filtered[i].clone());
+                    self.view_mode = ViewMode::EventDetail;
+                }
+            }
+            ViewMode::EventDetail => {
+                // Already in detail view
             }
         }
         Ok(())
     }
 
     fn go_back(&mut self) {
-        if self.view_mode == ViewMode::LogEventList {
-            self.view_mode = ViewMode::LogGroupList;
-            self.log_events.clear();
-            self.search_query.clear();
-            self.search_mode = false;
-            self.log_event_filter.clear();
-            self.next_token = None;
-            self.previous_tokens.clear();
-            self.current_page = 1;
-            self.update_selection_after_filter();
+        match self.view_mode {
+            ViewMode::EventDetail => {
+                self.view_mode = ViewMode::EventList;
+                self.selected_log_event = None;
+            }
+            ViewMode::EventList => {
+                self.view_mode = ViewMode::GroupList;
+                self.log_events.clear();
+                self.search_query.clear();
+                self.search_mode = false;
+                self.log_event_filter.clear();
+                self.next_token = None;
+                self.previous_tokens.clear();
+                self.current_page = 1;
+                self.update_selection_after_filter();
+            }
+            ViewMode::GroupList => {
+                // Already at top level
+            }
         }
     }
 
@@ -314,8 +341,9 @@ impl App {
 
     fn update_selection_after_filter(&mut self) {
         let filtered_count = match self.view_mode {
-            ViewMode::LogGroupList => self.filtered_log_groups().len(),
-            ViewMode::LogEventList => self.filtered_log_events().len(),
+            ViewMode::GroupList => self.filtered_log_groups().len(),
+            ViewMode::EventList => self.filtered_log_events().len(),
+            ViewMode::EventDetail => return, // No filtering in detail view
         };
 
         if filtered_count == 0 {
@@ -331,8 +359,9 @@ impl App {
 
     fn next_filtered(&mut self) {
         let filtered_count = match self.view_mode {
-            ViewMode::LogGroupList => self.filtered_log_groups().len(),
-            ViewMode::LogEventList => self.filtered_log_events().len(),
+            ViewMode::GroupList => self.filtered_log_groups().len(),
+            ViewMode::EventList => self.filtered_log_events().len(),
+            ViewMode::EventDetail => return, // No navigation in detail view
         };
 
         if filtered_count == 0 {
@@ -354,8 +383,9 @@ impl App {
 
     fn previous_filtered(&mut self) {
         let filtered_count = match self.view_mode {
-            ViewMode::LogGroupList => self.filtered_log_groups().len(),
-            ViewMode::LogEventList => self.filtered_log_events().len(),
+            ViewMode::GroupList => self.filtered_log_groups().len(),
+            ViewMode::EventList => self.filtered_log_events().len(),
+            ViewMode::EventDetail => return, // No navigation in detail view
         };
 
         if filtered_count == 0 {
@@ -468,17 +498,18 @@ async fn run_app<B: ratatui::backend::Backend>(
                     KeyCode::Esc => {
                         app.filter_mode = false;
                         match app.view_mode {
-                            ViewMode::LogGroupList => app.log_group_filter.clear(),
-                            ViewMode::LogEventList => app.log_event_filter.clear(),
+                            ViewMode::GroupList => app.log_group_filter.clear(),
+                            ViewMode::EventList => app.log_event_filter.clear(),
+                            ViewMode::EventDetail => {}
                         }
                     }
                     KeyCode::Enter => {
                         app.filter_mode = false;
                         match app.view_mode {
-                            ViewMode::LogGroupList => {
+                            ViewMode::GroupList => {
                                 let _ = app.apply_filter(client).await;
                             }
-                            ViewMode::LogEventList => {
+                            ViewMode::EventList => {
                                 if let Some(log_group) = app.selected_log_group.clone() {
                                     // Reset pagination when applying filter
                                     app.next_token = None;
@@ -487,19 +518,22 @@ async fn run_app<B: ratatui::backend::Backend>(
                                     let _ = app.load_log_events(client, &log_group, None).await;
                                 }
                             }
+                            ViewMode::EventDetail => {}
                         }
                     }
                     KeyCode::Char(c) => match app.view_mode {
-                        ViewMode::LogGroupList => app.log_group_filter.push(c),
-                        ViewMode::LogEventList => app.log_event_filter.push(c),
+                        ViewMode::GroupList => app.log_group_filter.push(c),
+                        ViewMode::EventList => app.log_event_filter.push(c),
+                        ViewMode::EventDetail => {}
                     },
                     KeyCode::Backspace => match app.view_mode {
-                        ViewMode::LogGroupList => {
+                        ViewMode::GroupList => {
                             app.log_group_filter.pop();
                         }
-                        ViewMode::LogEventList => {
+                        ViewMode::EventList => {
                             app.log_event_filter.pop();
                         }
+                        ViewMode::EventDetail => {}
                     },
                     _ => {}
                 }
@@ -509,48 +543,60 @@ async fn run_app<B: ratatui::backend::Backend>(
                         app.should_quit = true;
                     }
                     KeyCode::Char('s') => {
-                        app.search_mode = true;
+                        if app.view_mode != ViewMode::EventDetail {
+                            app.search_mode = true;
+                        }
                     }
                     KeyCode::Char('f') => {
-                        app.filter_mode = true;
+                        if app.view_mode != ViewMode::EventDetail {
+                            app.filter_mode = true;
+                        }
                     }
                     KeyCode::Char('n') => {
-                        if app.next_token.is_some() {
+                        if app.view_mode != ViewMode::EventDetail && app.next_token.is_some() {
                             let _ = app.next_page(client).await;
                         }
                     }
                     KeyCode::Char('p') => {
-                        if !app.previous_tokens.is_empty() {
+                        if app.view_mode != ViewMode::EventDetail && !app.previous_tokens.is_empty()
+                        {
                             let _ = app.previous_page(client).await;
                         }
                     }
                     KeyCode::Esc => {
-                        let current_filter_empty = match app.view_mode {
-                            ViewMode::LogGroupList => app.log_group_filter.is_empty(),
-                            ViewMode::LogEventList => app.log_event_filter.is_empty(),
-                        };
-
-                        if !current_filter_empty {
-                            match app.view_mode {
-                                ViewMode::LogGroupList => {
-                                    app.log_group_filter.clear();
-                                    let _ = app.apply_filter(client).await;
-                                }
-                                ViewMode::LogEventList => {
-                                    app.log_event_filter.clear();
-                                    if let Some(log_group) = app.selected_log_group.clone() {
-                                        app.next_token = None;
-                                        app.previous_tokens.clear();
-                                        app.current_page = 1;
-                                        let _ = app.load_log_events(client, &log_group, None).await;
-                                    }
-                                }
-                            }
-                        } else if !app.search_query.is_empty() {
-                            app.search_query.clear();
-                            app.update_selection_after_filter();
-                        } else if app.view_mode == ViewMode::LogEventList {
+                        if app.view_mode == ViewMode::EventDetail {
                             app.go_back();
+                        } else {
+                            let current_filter_empty = match app.view_mode {
+                                ViewMode::GroupList => app.log_group_filter.is_empty(),
+                                ViewMode::EventList => app.log_event_filter.is_empty(),
+                                ViewMode::EventDetail => true,
+                            };
+
+                            if !current_filter_empty {
+                                match app.view_mode {
+                                    ViewMode::GroupList => {
+                                        app.log_group_filter.clear();
+                                        let _ = app.apply_filter(client).await;
+                                    }
+                                    ViewMode::EventList => {
+                                        app.log_event_filter.clear();
+                                        if let Some(log_group) = app.selected_log_group.clone() {
+                                            app.next_token = None;
+                                            app.previous_tokens.clear();
+                                            app.current_page = 1;
+                                            let _ =
+                                                app.load_log_events(client, &log_group, None).await;
+                                        }
+                                    }
+                                    ViewMode::EventDetail => {}
+                                }
+                            } else if !app.search_query.is_empty() {
+                                app.search_query.clear();
+                                app.update_selection_after_filter();
+                            } else if app.view_mode == ViewMode::EventList {
+                                app.go_back();
+                            }
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -577,8 +623,9 @@ async fn run_app<B: ratatui::backend::Backend>(
 
 fn ui(f: &mut Frame, app: &mut App) {
     let current_filter = match app.view_mode {
-        ViewMode::LogGroupList => &app.log_group_filter,
-        ViewMode::LogEventList => &app.log_event_filter,
+        ViewMode::GroupList => &app.log_group_filter,
+        ViewMode::EventList => &app.log_event_filter,
+        ViewMode::EventDetail => &app.log_event_filter,
     };
 
     let chunks = if app.search_mode || !app.search_query.is_empty() || !current_filter.is_empty() {
@@ -609,14 +656,14 @@ fn ui(f: &mut Frame, app: &mut App) {
     if app.search_mode || !app.search_query.is_empty() || !current_filter.is_empty() {
         render_search_input(f, chunks[1], app);
         match app.view_mode {
-            ViewMode::LogGroupList => render_log_group_list(f, chunks[2], app),
-            ViewMode::LogEventList => render_log_event_list(f, chunks[2], app),
+            ViewMode::GroupList => render_log_group_list(f, chunks[2], app),
+            ViewMode::EventList | ViewMode::EventDetail => render_log_event_list(f, chunks[2], app),
         }
         render_footer(f, chunks[3], app);
     } else {
         match app.view_mode {
-            ViewMode::LogGroupList => render_log_group_list(f, chunks[1], app),
-            ViewMode::LogEventList => render_log_event_list(f, chunks[1], app),
+            ViewMode::GroupList => render_log_group_list(f, chunks[1], app),
+            ViewMode::EventList | ViewMode::EventDetail => render_log_event_list(f, chunks[1], app),
         }
         render_footer(f, chunks[2], app);
     }
@@ -625,11 +672,16 @@ fn ui(f: &mut Frame, app: &mut App) {
     if app.filter_mode {
         render_filter_modal(f, app);
     }
+
+    // Render log event detail modal on top if in detail view mode
+    if app.view_mode == ViewMode::EventDetail {
+        render_log_event_detail_modal(f, app);
+    }
 }
 
 fn render_header(f: &mut Frame, area: Rect, app: &App) {
     let title = match app.view_mode {
-        ViewMode::LogGroupList => {
+        ViewMode::GroupList => {
             if app.is_loading {
                 format!(
                     "CloudWatch Log Groups - Loading... (Page {})",
@@ -639,7 +691,7 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
                 format!("CloudWatch Log Groups (Page {})", app.current_page)
             }
         }
-        ViewMode::LogEventList => {
+        ViewMode::EventList | ViewMode::EventDetail => {
             let log_group = app.selected_log_group.as_deref().unwrap_or("Unknown");
             if app.is_loading {
                 format!(
@@ -664,8 +716,9 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_search_input(f: &mut Frame, area: Rect, app: &App) {
     let current_filter = match app.view_mode {
-        ViewMode::LogGroupList => &app.log_group_filter,
-        ViewMode::LogEventList => &app.log_event_filter,
+        ViewMode::GroupList => &app.log_group_filter,
+        ViewMode::EventList => &app.log_event_filter,
+        ViewMode::EventDetail => &app.log_event_filter,
     };
 
     let (search_text, style, title) = if app.filter_mode {
@@ -843,15 +896,16 @@ fn render_log_event_list(f: &mut Frame, area: Rect, app: &mut App) {
 
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let current_filter = match app.view_mode {
-        ViewMode::LogGroupList => &app.log_group_filter,
-        ViewMode::LogEventList => &app.log_event_filter,
+        ViewMode::GroupList => &app.log_group_filter,
+        ViewMode::EventList => &app.log_event_filter,
+        ViewMode::EventDetail => &app.log_event_filter,
     };
 
     let footer_text = if app.search_mode {
         "Type to search | Enter: Exit search | Esc: Clear & Exit | ↑/↓: Navigate".to_string()
     } else if !current_filter.is_empty() || !app.search_query.is_empty() {
         match app.view_mode {
-            ViewMode::LogGroupList => format!(
+            ViewMode::GroupList => format!(
                 "f: Filter | s: Search | Esc: Clear | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
                 if !app.previous_tokens.is_empty() {
                     " | p: Prev"
@@ -864,8 +918,8 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ""
                 }
             ),
-            ViewMode::LogEventList => format!(
-                "f: Filter | s: Search | Esc: Clear/Back | ↑/k: Up | ↓/j: Down | q: Quit{}{}",
+            ViewMode::EventList => format!(
+                "f: Filter | s: Search | Esc: Clear/Back | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
                 if !app.previous_tokens.is_empty() {
                     " | p: Prev"
                 } else {
@@ -877,10 +931,11 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ""
                 }
             ),
+            ViewMode::EventDetail => "Esc: Close | q: Quit".to_string(),
         }
     } else {
         match app.view_mode {
-            ViewMode::LogGroupList => format!(
+            ViewMode::GroupList => format!(
                 "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Enter: Select | q: Quit{}{}",
                 if !app.previous_tokens.is_empty() {
                     " | p: Prev page"
@@ -893,8 +948,8 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ""
                 }
             ),
-            ViewMode::LogEventList => format!(
-                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Esc: Back | q: Quit{}{}",
+            ViewMode::EventList => format!(
+                "f: Filter | s: Search | ↑/k: Up | ↓/j: Down | Enter: Select | Esc: Back | q: Quit{}{}",
                 if !app.previous_tokens.is_empty() {
                     " | p: Prev page"
                 } else {
@@ -906,6 +961,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
                     ""
                 }
             ),
+            ViewMode::EventDetail => "Esc: Close | q: Quit".to_string(),
         }
     };
 
@@ -960,7 +1016,7 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         .split(area);
 
     let (title_text, description_text, examples_text) = match app.view_mode {
-        ViewMode::LogGroupList => (
+        ViewMode::GroupList => (
             "CloudWatch Log Group Filter",
             "Filter log groups using AWS CloudWatch pattern matching.\n\
             Use regex patterns (^ for prefix, | for multiple patterns).",
@@ -968,7 +1024,15 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
             /aws/lambda/my-func   (exact match)\n\
             ^/aws/lambda/|^/ecs/  (multiple patterns)",
         ),
-        ViewMode::LogEventList => (
+        ViewMode::EventList => (
+            "CloudWatch Log Event Filter",
+            "Filter log events using AWS CloudWatch Logs filter pattern.\n\
+            Use pattern syntax to match log events.",
+            "[ERROR]               (contains ERROR)\n\
+            [level=ERROR]         (structured log)\n\
+            { $.level = \"ERROR\" }  (JSON filter)",
+        ),
+        ViewMode::EventDetail => (
             "CloudWatch Log Event Filter",
             "Filter log events using AWS CloudWatch Logs filter pattern.\n\
             Use pattern syntax to match log events.",
@@ -1003,8 +1067,9 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
 
     // Input
     let current_filter = match app.view_mode {
-        ViewMode::LogGroupList => &app.log_group_filter,
-        ViewMode::LogEventList => &app.log_event_filter,
+        ViewMode::GroupList => &app.log_group_filter,
+        ViewMode::EventList => &app.log_event_filter,
+        ViewMode::EventDetail => &app.log_event_filter,
     };
     let input_text = format!("{}█", current_filter);
     let input = Paragraph::new(input_text)
@@ -1025,6 +1090,94 @@ fn render_filter_modal(f: &mut Frame, app: &App) {
         .title(" Filter ")
         .title_alignment(ratatui::layout::Alignment::Center);
     f.render_widget(border, area);
+}
+
+fn render_log_event_detail_modal(f: &mut Frame, app: &App) {
+    use ratatui::widgets::{Clear, Wrap};
+
+    let area = centered_rect(90, 80, f.area());
+
+    // Clear the background area to make modal opaque
+    f.render_widget(Clear, area);
+
+    // Add a black background
+    let background = Block::default().style(Style::default().bg(Color::Black));
+    f.render_widget(background, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(3), // Title
+            Constraint::Length(3), // Timestamp
+            Constraint::Length(3), // Log stream name
+            Constraint::Min(10),   // Message content
+            Constraint::Length(1), // Footer
+        ])
+        .split(area);
+
+    if let Some(event) = &app.selected_log_event {
+        // Title
+        let title = Paragraph::new("Log Event Details")
+            .style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .alignment(ratatui::layout::Alignment::Center)
+            .block(Block::default().borders(Borders::ALL));
+        f.render_widget(title, chunks[0]);
+
+        // Timestamp
+        let timestamp_text = if let Some(ts) = event.timestamp {
+            format!("Timestamp: {}", format_timestamp(ts))
+        } else {
+            "Timestamp: N/A".to_string()
+        };
+        let timestamp = Paragraph::new(timestamp_text)
+            .style(Style::default().fg(Color::Yellow))
+            .block(Block::default().borders(Borders::ALL));
+        f.render_widget(timestamp, chunks[1]);
+
+        // Log stream name
+        let stream_name = Paragraph::new(format!("Log Stream: {}", event.log_stream_name))
+            .style(Style::default().fg(Color::Cyan))
+            .block(Block::default().borders(Borders::ALL));
+        f.render_widget(stream_name, chunks[2]);
+
+        // Message content with pretty-printing
+        let formatted_message = format_log_message(&event.message);
+        let message = Paragraph::new(formatted_message)
+            .style(Style::default().fg(Color::White))
+            .block(Block::default().borders(Borders::ALL).title("Message"))
+            .wrap(Wrap { trim: false });
+        f.render_widget(message, chunks[3]);
+
+        // Footer
+        let footer = Paragraph::new("Esc: Close | q: Quit")
+            .style(Style::default().fg(Color::Gray))
+            .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(footer, chunks[4]);
+    }
+
+    // Render the modal border
+    let border = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Blue))
+        .title(" Log Event Detail ")
+        .title_alignment(ratatui::layout::Alignment::Center);
+    f.render_widget(border, area);
+}
+
+fn format_log_message(message: &str) -> String {
+    // Try to parse as JSON and pretty-print
+    if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(message) {
+        // Pretty-print with 2-space indentation
+        serde_json::to_string_pretty(&json_value).unwrap_or_else(|_| message.to_string())
+    } else {
+        // Return as-is if not valid JSON
+        message.to_string()
+    }
 }
 
 fn format_timestamp(timestamp_ms: i64) -> String {
